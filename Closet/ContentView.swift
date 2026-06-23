@@ -10,6 +10,48 @@ import SwiftData
 import PhotosUI
 import UniformTypeIdentifiers
 
+private enum WornFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case unworn = "未穿"
+    case worn = "已穿"
+
+    var id: String { rawValue }
+}
+
+private struct HosieryModelGroup: Identifiable {
+    let brand: String
+    let modelName: String
+    let items: [HosieryItem]
+
+    var id: String {
+        "\(brand)\u{0}\(modelName)"
+    }
+
+    var displayModelName: String {
+        let trimmedModelName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedModelName.isEmpty ? "未标注型号" : trimmedModelName
+    }
+
+    var variantSummary: String {
+        let colors = Array(Set(items.map { $0.color.trimmingCharacters(in: .whitespacesAndNewlines) }))
+            .filter { !$0.isEmpty }
+            .sorted { $0.localizedCompare($1) == .orderedAscending }
+
+        let visibleColors = colors.prefix(4).joined(separator: " · ")
+        let hiddenColorCount = colors.count - 4
+
+        guard hiddenColorCount > 0 else {
+            return visibleColors
+        }
+
+        return "\(visibleColors) +\(hiddenColorCount)"
+    }
+
+    var totalQuantity: Int {
+        items.reduce(0) { $0 + $1.quantity }
+    }
+}
+
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: [SortDescriptor(\HosieryItem.brand), SortDescriptor(\HosieryItem.modelName)]) private var items: [HosieryItem]
@@ -17,17 +59,72 @@ struct ContentView: View {
     @State private var isShowingCSVImporter = false
     @State private var importedItemCount = 0
     @State private var isShowingImportResult = false
+    @State private var searchText = ""
+    @State private var isShowingFilterSheet = false
+    @State private var selectedBrandFilters: Set<String> = []
+    @State private var selectedSheenFilters: Set<String> = []
+    @State private var selectedCrotchTypeFilters: Set<String> = []
+    @State private var wornFilter: WornFilter = .all
 
     private let backgroundColor = Color(red: 12.0 / 255.0, green: 12.0 / 255.0, blue: 13.0 / 255.0)
     private let brandColor = Color(red: 196.0 / 255.0, green: 146.0 / 255.0, blue: 61.0 / 255.0)
     private let cardColor = Color.white.opacity(0.08)
 
-    private var groupedItems: [(brand: String, items: [HosieryItem])] {
-        Dictionary(grouping: items) { item in
+    private var brandOptions: [String] {
+        uniqueSortedOptions(from: items.map { normalizedBrand($0.brand) })
+    }
+
+    private var sheenOptions: [String] {
+        uniqueSortedOptions(from: items.map(\.sheen))
+    }
+
+    private var crotchTypeOptions: [String] {
+        uniqueSortedOptions(from: items.map(\.crotchType))
+    }
+
+    private var hasActiveFilters: Bool {
+        !selectedBrandFilters.isEmpty
+            || !selectedSheenFilters.isEmpty
+            || !selectedCrotchTypeFilters.isEmpty
+            || wornFilter != .all
+    }
+
+    private var filteredItems: [HosieryItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return items.filter { item in
+            let matchesSearch = query.isEmpty
+                || item.brand.localizedCaseInsensitiveContains(query)
+                || item.modelName.localizedCaseInsensitiveContains(query)
+                || item.color.localizedCaseInsensitiveContains(query)
+
+            let matchesBrand = selectedBrandFilters.isEmpty
+                || selectedBrandFilters.contains(normalizedBrand(item.brand))
+            let matchesSheen = selectedSheenFilters.isEmpty
+                || selectedSheenFilters.contains(item.sheen.trimmingCharacters(in: .whitespacesAndNewlines))
+            let matchesCrotchType = selectedCrotchTypeFilters.isEmpty
+                || selectedCrotchTypeFilters.contains(item.crotchType.trimmingCharacters(in: .whitespacesAndNewlines))
+            let matchesWorn: Bool
+
+            switch wornFilter {
+            case .all:
+                matchesWorn = true
+            case .unworn:
+                matchesWorn = !item.isWorn
+            case .worn:
+                matchesWorn = item.isWorn
+            }
+
+            return matchesSearch && matchesBrand && matchesSheen && matchesCrotchType && matchesWorn
+        }
+    }
+
+    private var groupedItems: [(brand: String, modelGroups: [HosieryModelGroup])] {
+        Dictionary(grouping: filteredItems) { item in
             item.brand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未标注品牌" : item.brand
         }
-        .map { brand, items in
-            (brand: brand, items: items.sorted { $0.modelName.localizedCompare($1.modelName) == .orderedAscending })
+        .map { brand, visibleItems in
+            (brand: brand, modelGroups: modelGroups(for: brand, visibleItems: visibleItems))
         }
         .sorted { $0.brand.localizedCompare($1.brand) == .orderedAscending }
     }
@@ -49,11 +146,11 @@ struct ContentView: View {
                     List {
                         ForEach(groupedItems, id: \.brand) { group in
                             Section {
-                                ForEach(group.items) { item in
+                                ForEach(group.modelGroups) { modelGroup in
                                     NavigationLink {
-                                        HosieryDetailView(item: item, backgroundColor: backgroundColor, brandColor: brandColor, cardColor: cardColor)
+                                        HosieryModelDetailView(modelGroup: modelGroup, backgroundColor: backgroundColor, brandColor: brandColor, cardColor: cardColor)
                                     } label: {
-                                        HosieryItemCard(item: item, brandColor: brandColor, cardColor: cardColor)
+                                        HosieryModelGroupCard(modelGroup: modelGroup, brandColor: brandColor, cardColor: cardColor)
                                     }
                                     .buttonStyle(.plain)
                                     .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
@@ -61,14 +158,14 @@ struct ContentView: View {
                                     .listRowBackground(backgroundColor)
                                     .swipeActions(edge: .trailing) {
                                         Button(role: .destructive) {
-                                            deleteItem(item)
+                                            deleteItems(modelGroup.items)
                                         } label: {
                                             Label("删除", systemImage: "trash")
                                         }
                                     }
                                 }
                             } header: {
-                                Text(group.brand)
+                                Text(group.brand.uppercased())
                                     .font(.headline)
                                     .foregroundStyle(brandColor)
                                     .textCase(nil)
@@ -88,6 +185,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Closet")
+            .searchable(text: $searchText, prompt: "搜索品牌、型号或颜色")
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbarBackground(backgroundColor, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
@@ -97,6 +195,17 @@ struct ContentView: View {
                         isShowingCSVImporter = true
                     }
                     .foregroundStyle(brandColor)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        isShowingFilterSheet = true
+                    } label: {
+                        Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                            .font(.headline)
+                            .foregroundStyle(brandColor)
+                    }
+                    .accessibilityLabel("筛选")
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -113,6 +222,25 @@ struct ContentView: View {
             .sheet(isPresented: $isShowingAddItem) {
                 HosieryItemFormView(backgroundColor: backgroundColor, brandColor: brandColor, cardColor: cardColor)
             }
+            .sheet(isPresented: $isShowingFilterSheet) {
+                HosieryFilterView(
+                    brandOptions: brandOptions,
+                    sheenOptions: sheenOptions,
+                    crotchTypeOptions: crotchTypeOptions,
+                    initialSelectedBrands: selectedBrandFilters,
+                    initialSelectedSheens: selectedSheenFilters,
+                    initialSelectedCrotchTypes: selectedCrotchTypeFilters,
+                    initialWornFilter: wornFilter,
+                    backgroundColor: backgroundColor,
+                    brandColor: brandColor,
+                    cardColor: cardColor
+                ) { brands, sheens, crotchTypes, worn in
+                    selectedBrandFilters = brands
+                    selectedSheenFilters = sheens
+                    selectedCrotchTypeFilters = crotchTypes
+                    wornFilter = worn
+                }
+            }
             .fileImporter(isPresented: $isShowingCSVImporter, allowedContentTypes: [.commaSeparatedText, .plainText]) { result in
                 importCSV(from: result)
             }
@@ -128,6 +256,55 @@ struct ContentView: View {
     private func deleteItem(_ item: HosieryItem) {
         modelContext.delete(item)
         try? modelContext.save()
+    }
+
+    private func deleteItems(_ items: [HosieryItem]) {
+        items.forEach { modelContext.delete($0) }
+        try? modelContext.save()
+    }
+
+    private func normalizedBrand(_ brand: String) -> String {
+        let trimmedBrand = brand.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedBrand.isEmpty ? "未标注品牌" : trimmedBrand
+    }
+
+    private func uniqueSortedOptions(from values: [String]) -> [String] {
+        Array(Set(values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+            .sorted { $0.localizedCompare($1) == .orderedAscending }
+    }
+
+    private func modelGroups(for brand: String, visibleItems: [HosieryItem]) -> [HosieryModelGroup] {
+        let visibleItemsByModelName = Dictionary(grouping: visibleItems) { item in
+            item.modelName
+        }
+
+        return visibleItemsByModelName
+            .compactMap { _, groupedItems in
+                guard let firstItem = groupedItems.first else {
+                    return nil
+                }
+
+                return HosieryModelGroup(
+                    brand: brand,
+                    modelName: firstItem.modelName,
+                    items: sortedModelItems(brand: brand, modelName: firstItem.modelName)
+                )
+            }
+            .sorted { $0.displayModelName.localizedCompare($1.displayModelName) == .orderedAscending }
+    }
+
+    private func sortedModelItems(brand: String, modelName: String) -> [HosieryItem] {
+        let matchingItems = items.filter { item in
+            normalizedBrand(item.brand) == brand && item.modelName == modelName
+        }
+
+        return matchingItems.sorted { firstItem, secondItem in
+            variantSortKey(for: firstItem).localizedCompare(variantSortKey(for: secondItem)) == .orderedAscending
+        }
+    }
+
+    private func variantSortKey(for item: HosieryItem) -> String {
+        "\(item.color) \(item.size)"
     }
 
     private func importCSV(from result: Result<URL, Error>) {
@@ -226,6 +403,144 @@ struct ContentView: View {
 
         columns.append(field)
         return columns
+    }
+}
+
+private struct HosieryFilterView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let brandOptions: [String]
+    let sheenOptions: [String]
+    let crotchTypeOptions: [String]
+    let backgroundColor: Color
+    let brandColor: Color
+    let cardColor: Color
+    let onApply: (Set<String>, Set<String>, Set<String>, WornFilter) -> Void
+
+    @State private var selectedBrands: Set<String>
+    @State private var selectedSheens: Set<String>
+    @State private var selectedCrotchTypes: Set<String>
+    @State private var wornFilter: WornFilter
+
+    init(
+        brandOptions: [String],
+        sheenOptions: [String],
+        crotchTypeOptions: [String],
+        initialSelectedBrands: Set<String>,
+        initialSelectedSheens: Set<String>,
+        initialSelectedCrotchTypes: Set<String>,
+        initialWornFilter: WornFilter,
+        backgroundColor: Color,
+        brandColor: Color,
+        cardColor: Color,
+        onApply: @escaping (Set<String>, Set<String>, Set<String>, WornFilter) -> Void
+    ) {
+        self.brandOptions = brandOptions
+        self.sheenOptions = sheenOptions
+        self.crotchTypeOptions = crotchTypeOptions
+        self.backgroundColor = backgroundColor
+        self.brandColor = brandColor
+        self.cardColor = cardColor
+        self.onApply = onApply
+        _selectedBrands = State(initialValue: initialSelectedBrands)
+        _selectedSheens = State(initialValue: initialSelectedSheens)
+        _selectedCrotchTypes = State(initialValue: initialSelectedCrotchTypes)
+        _wornFilter = State(initialValue: initialWornFilter)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                filterSection(title: "品牌", options: brandOptions, selection: $selectedBrands)
+                filterSection(title: "光泽度", options: sheenOptions, selection: $selectedSheens)
+                filterSection(title: "裆型", options: crotchTypeOptions, selection: $selectedCrotchTypes)
+
+                Section("是否已穿") {
+                    Picker("是否已穿", selection: $wornFilter) {
+                        ForEach(WornFilter.allCases) { filter in
+                            Text(filter.rawValue).tag(filter)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .listRowBackground(cardColor)
+            }
+            .scrollContentBackground(.hidden)
+            .background(backgroundColor)
+            .navigationTitle("筛选")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbarBackground(backgroundColor, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 12) {
+                    Button("重置") {
+                        resetFilters()
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .foregroundStyle(.white)
+                    .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                    Button("应用") {
+                        onApply(selectedBrands, selectedSheens, selectedCrotchTypes, wornFilter)
+                        dismiss()
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .foregroundStyle(.black)
+                    .background(brandColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .padding(16)
+                .background(backgroundColor)
+            }
+        }
+        .tint(brandColor)
+        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private func filterSection(title: String, options: [String], selection: Binding<Set<String>>) -> some View {
+        Section(title) {
+            if options.isEmpty {
+                Text("暂无可选项")
+                    .foregroundStyle(.white.opacity(0.5))
+            } else {
+                ForEach(options, id: \.self) { option in
+                    Button {
+                        toggle(option, in: selection)
+                    } label: {
+                        HStack {
+                            Text(option)
+                                .foregroundStyle(.white)
+
+                            Spacer()
+
+                            if selection.wrappedValue.contains(option) {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(brandColor)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .listRowBackground(cardColor)
+    }
+
+    private func toggle(_ option: String, in selection: Binding<Set<String>>) {
+        if selection.wrappedValue.contains(option) {
+            selection.wrappedValue.remove(option)
+        } else {
+            selection.wrappedValue.insert(option)
+        }
+    }
+
+    private func resetFilters() {
+        selectedBrands.removeAll()
+        selectedSheens.removeAll()
+        selectedCrotchTypes.removeAll()
+        wornFilter = .all
     }
 }
 
@@ -387,21 +702,21 @@ private struct HosieryItemFormView: View {
     }
 }
 
-private struct HosieryItemCard: View {
-    let item: HosieryItem
+private struct HosieryModelGroupCard: View {
+    let modelGroup: HosieryModelGroup
     let brandColor: Color
     let cardColor: Color
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text(item.modelName)
+                Text(modelGroup.displayModelName)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.white)
 
                 Spacer()
 
-                Text("x\(item.quantity)")
+                Text("x\(modelGroup.totalQuantity)")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(brandColor)
                     .padding(.horizontal, 10)
@@ -409,10 +724,856 @@ private struct HosieryItemCard: View {
                     .background(brandColor.opacity(0.18), in: Capsule())
             }
 
-            HStack(spacing: 10) {
-                InventoryPill(text: item.color)
-                InventoryPill(text: item.size)
+            Text(modelGroup.variantSummary.isEmpty ? "暂无变体信息" : modelGroup.variantSummary)
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.72))
+                .lineLimit(2)
+        }
+        .padding(16)
+        .background(cardColor, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(.white.opacity(0.08), lineWidth: 1)
+        }
+    }
+}
+
+private struct HosieryModelDetailView: View {
+    let modelGroup: HosieryModelGroup
+    let backgroundColor: Color
+    let brandColor: Color
+    let cardColor: Color
+
+    private let colorGridColumns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
+    var body: some View {
+        ZStack {
+            backgroundColor
+                .ignoresSafeArea()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    header
+
+                    LazyVStack(alignment: .leading, spacing: 22) {
+                        ForEach(styleGroups) { styleGroup in
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text(styleGroup.style)
+                                    .font(.headline)
+                                    .foregroundStyle(brandColor)
+
+                                LazyVGrid(columns: colorGridColumns, spacing: 12) {
+                                    ForEach(styleGroup.colorGroups) { colorGroup in
+                                        NavigationLink {
+                                            ColorDetailView(colorGroup: colorGroup, backgroundColor: backgroundColor, brandColor: brandColor, cardColor: cardColor)
+                                        } label: {
+                                            HosieryColorTile(colorGroup: colorGroup, brandColor: brandColor, cardColor: cardColor)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(20)
             }
+        }
+        .navigationTitle("型号详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarBackground(backgroundColor, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(modelGroup.brand.uppercased())
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(brandColor)
+
+            Text(modelGroup.displayModelName)
+                .font(.largeTitle.weight(.bold))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("总件数 \(modelGroup.totalQuantity)")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.68))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 8)
+    }
+
+    private var styleGroups: [HosieryStyleGroup] {
+        let groupedByStyle = Dictionary(grouping: modelGroup.items) { item in
+            normalizedStyle(item.style)
+        }
+
+        return groupedByStyle
+            .map { style, items in
+                HosieryStyleGroup(style: style, colorGroups: colorGroups(for: style, items: items))
+            }
+            .sorted { $0.style.localizedCompare($1.style) == .orderedAscending }
+    }
+
+    private func colorGroups(for style: String, items: [HosieryItem]) -> [HosieryColorGroup] {
+        let groupedByColor = Dictionary(grouping: items) { item in
+            normalizedColor(item.color)
+        }
+
+        return groupedByColor
+            .map { color, items in
+                HosieryColorGroup(style: style, color: color, items: items.sorted { $0.size.localizedCompare($1.size) == .orderedAscending })
+            }
+            .sorted { $0.color.localizedCompare($1.color) == .orderedAscending }
+    }
+
+    private func normalizedStyle(_ style: String) -> String {
+        let trimmedStyle = style.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedStyle.isEmpty ? "未标注款式" : trimmedStyle
+    }
+
+    private func normalizedColor(_ color: String) -> String {
+        let trimmedColor = color.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedColor.isEmpty ? "未标注颜色" : trimmedColor
+    }
+}
+
+private struct HosieryStyleGroup: Identifiable {
+    let style: String
+    let colorGroups: [HosieryColorGroup]
+
+    var id: String { style }
+}
+
+private struct HosieryColorGroup: Identifiable {
+    let style: String
+    let color: String
+    let items: [HosieryItem]
+
+    var id: String {
+        "\(style)\u{0}\(color)"
+    }
+
+    var totalQuantity: Int {
+        items.reduce(0) { $0 + $1.quantity }
+    }
+
+    var firstProductImageData: Data? {
+        items.lazy.compactMap { $0.productImagesData.first }.first
+    }
+
+    var productImagesData: [Data] {
+        items.flatMap(\.productImagesData)
+    }
+
+    var wornImagesData: [Data] {
+        items.flatMap(\.wornImagesData)
+    }
+
+    var representativeItem: HosieryItem? {
+        items.first
+    }
+
+    var sizeGroups: [HosierySizeGroup] {
+        Dictionary(grouping: items) { item in
+            let trimmedSize = item.size.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmedSize.isEmpty ? "未标注尺码" : trimmedSize
+        }
+        .map { size, items in
+            HosierySizeGroup(size: size, items: items)
+        }
+        .sorted { $0.size.localizedCompare($1.size) == .orderedAscending }
+    }
+}
+
+private struct HosierySizeGroup: Identifiable {
+    let size: String
+    let items: [HosieryItem]
+
+    var id: String { size }
+
+    var totalQuantity: Int {
+        items.reduce(0) { $0 + $1.quantity }
+    }
+}
+
+private struct HosieryColorTile: View {
+    let colorGroup: HosieryColorGroup
+    let brandColor: Color
+    let cardColor: Color
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            tileBackground
+
+            LinearGradient(
+                colors: [.black.opacity(0.78), .black.opacity(0.42)],
+                startPoint: .bottom,
+                endPoint: .top
+            )
+            .frame(height: 58)
+            .frame(maxWidth: .infinity)
+            .overlay(alignment: .leading) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(colorGroup.color)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    Text("x\(colorGroup.totalQuantity)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(brandColor)
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(.white.opacity(0.08), lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private var tileBackground: some View {
+        if let imageData = colorGroup.firstProductImageData, let image = UIImage(data: imageData) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ZStack {
+                Color.white.opacity(0.08)
+
+                Text(colorGroup.color)
+                    .font(.headline)
+                    .foregroundStyle(.white.opacity(0.68))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(12)
+            }
+        }
+    }
+}
+
+private struct ColorDetailView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    @State private var itemToEdit: HosieryItem?
+    @State private var isEditingInventory = false
+    @State private var isShowingAddSize = false
+    @State private var selectedProductImageItems: [PhotosPickerItem] = []
+    @State private var selectedWornImageItems: [PhotosPickerItem] = []
+
+    let colorGroup: HosieryColorGroup
+    let backgroundColor: Color
+    let brandColor: Color
+    let cardColor: Color
+
+    var body: some View {
+        ZStack {
+            backgroundColor
+                .ignoresSafeArea()
+
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        basicInfo
+                        officialImages(width: proxy.size.width)
+
+                        wornImagesSection(width: proxy.size.width)
+
+                        inventorySection
+                    }
+                    .padding(.bottom, 24)
+                }
+            }
+        }
+        .navigationTitle(colorGroup.color)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarBackground(backgroundColor, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(.white.opacity(0.12), in: Circle())
+                }
+                .accessibilityLabel("返回")
+            }
+
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("编辑") {
+                    itemToEdit = colorGroup.representativeItem
+                }
+                .foregroundStyle(brandColor)
+                .disabled(colorGroup.representativeItem == nil)
+            }
+        }
+        .sheet(item: $itemToEdit) { item in
+            HosieryItemFormView(item: item, backgroundColor: backgroundColor, brandColor: brandColor, cardColor: cardColor)
+        }
+        .sheet(isPresented: $isShowingAddSize) {
+            AddSizeInventoryView(
+                sizeOptions: sizeOptions,
+                backgroundColor: backgroundColor,
+                brandColor: brandColor,
+                cardColor: cardColor
+            ) { size, quantity in
+                addSize(size: size, quantity: quantity)
+            }
+        }
+        .onChange(of: selectedProductImageItems) {
+            Task {
+                await appendImages(from: selectedProductImageItems, to: \.productImagesData)
+                selectedProductImageItems.removeAll()
+            }
+        }
+        .onChange(of: selectedWornImageItems) {
+            Task {
+                await appendImages(from: selectedWornImageItems, to: \.wornImagesData)
+                selectedWornImageItems.removeAll()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func officialImages(width: CGFloat) -> some View {
+        let imagesData = colorGroup.productImagesData
+
+        if imagesData.isEmpty {
+            PhotosPicker(selection: $selectedProductImageItems, matching: .images) {
+                AddImagePlaceholder(title: "+ 添加官方图", brandColor: brandColor)
+                    .padding(.horizontal, 20)
+            }
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(imagesData.enumerated()), id: \.offset) { _, imageData in
+                        DetailImage(data: imageData)
+                            .frame(width: width * 0.55, height: width * 0.55)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    PhotosPicker(selection: $selectedProductImageItems, matching: .images) {
+                        AddImageTile(brandColor: brandColor)
+                            .frame(width: width * 0.28, height: width * 0.55)
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
+    private var basicInfo: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let item = colorGroup.representativeItem {
+                Text(item.brand.uppercased())
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(brandColor)
+
+                Text(item.modelName)
+                    .font(.largeTitle.weight(.bold))
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("\(colorGroup.color) · \(item.style)")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+
+                HStack(spacing: 8) {
+                    DetailPill(text: item.style)
+                    DetailPill(text: item.sheen)
+                }
+
+                let description = item.itemDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !description.isEmpty {
+                    Text(description)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private var inventorySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("库存")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+
+                Spacer()
+
+                if !isEditingInventory {
+                    Button("编辑库存") {
+                        isEditingInventory = true
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(brandColor)
+                }
+            }
+
+            VStack(spacing: 10) {
+                ForEach(colorGroup.sizeGroups) { sizeGroup in
+                    if isEditingInventory {
+                        HosieryQuantityEditRow(
+                            sizeGroup: sizeGroup,
+                            brandColor: brandColor,
+                            cardColor: cardColor,
+                            onDecrement: { decrement(sizeGroup) },
+                            onIncrement: { increment(sizeGroup) }
+                        )
+                    } else {
+                        HosieryQuantitySummaryRow(sizeGroup: sizeGroup, cardColor: cardColor)
+                    }
+                }
+
+                if isEditingInventory {
+                    Button {
+                        isShowingAddSize = true
+                    } label: {
+                        HStack {
+                            Image(systemName: "plus")
+                            Text("添加尺码")
+                            Spacer()
+                        }
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(brandColor)
+                        .padding(16)
+                        .background(cardColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button("完成") {
+                        isEditingInventory = false
+                    }
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .foregroundStyle(.black)
+                    .background(brandColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func wornImagesSection(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("上身效果")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 20)
+
+            if colorGroup.wornImagesData.isEmpty {
+                PhotosPicker(selection: $selectedWornImageItems, matching: .images) {
+                    AddImagePlaceholder(title: "+ 添加实穿图", brandColor: brandColor)
+                        .padding(.horizontal, 20)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(colorGroup.wornImagesData.enumerated()), id: \.offset) { index, imageData in
+                        DetailFitImage(data: imageData)
+                            .frame(maxWidth: .infinity)
+
+                        Rectangle()
+                            .fill(.white.opacity(0.12))
+                            .frame(height: 1)
+                            .opacity(index < colorGroup.wornImagesData.count - 1 ? 1 : 0)
+                    }
+
+                    PhotosPicker(selection: $selectedWornImageItems, matching: .images) {
+                        AddImagePlaceholder(title: "+ 添加实穿图", brandColor: brandColor)
+                            .padding(20)
+                    }
+                }
+            }
+        }
+    }
+
+    private func increment(_ sizeGroup: HosierySizeGroup) {
+        guard let item = sizeGroup.items.first else {
+            return
+        }
+
+        item.quantity += 1
+        try? modelContext.save()
+    }
+
+    private func decrement(_ sizeGroup: HosierySizeGroup) {
+        guard let item = sizeGroup.items.first(where: { $0.quantity > 0 }) else {
+            return
+        }
+
+        item.quantity -= 1
+        try? modelContext.save()
+    }
+
+    private var sizeOptions: [String] {
+        let commonSizes = ["S", "M", "L", "XL", "2", "3/M", "4/L"]
+        let existingSizes = colorGroup.sizeGroups.map(\.size)
+        return Array(Set(commonSizes + existingSizes))
+            .sorted { $0.localizedCompare($1) == .orderedAscending }
+    }
+
+    private func addSize(size: String, quantity: Int) {
+        guard let item = colorGroup.representativeItem else {
+            return
+        }
+
+        let newItem = HosieryItem(
+            brand: item.brand,
+            modelName: item.modelName,
+            style: item.style,
+            crotchType: item.crotchType,
+            sheen: item.sheen,
+            color: item.color,
+            size: size,
+            quantity: max(quantity, 0),
+            itemDescription: item.itemDescription,
+            notes: item.notes
+        )
+
+        modelContext.insert(newItem)
+        try? modelContext.save()
+    }
+
+    private func appendImages(from pickerItems: [PhotosPickerItem], to keyPath: ReferenceWritableKeyPath<HosieryItem, [Data]>) async {
+        guard let item = colorGroup.representativeItem, !pickerItems.isEmpty else {
+            return
+        }
+
+        var newImagesData: [Data] = []
+
+        for pickerItem in pickerItems {
+            if let data = try? await pickerItem.loadTransferable(type: Data.self) {
+                newImagesData.append(data)
+            }
+        }
+
+        guard !newImagesData.isEmpty else {
+            return
+        }
+
+        item[keyPath: keyPath].append(contentsOf: newImagesData)
+        try? modelContext.save()
+    }
+}
+
+private struct DetailPill: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.78))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+private struct AddImagePlaceholder: View {
+    let title: String
+    let brandColor: Color
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .stroke(style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
+            .foregroundStyle(.white.opacity(0.28))
+            .frame(maxWidth: .infinity, minHeight: 140)
+            .overlay {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(brandColor)
+            }
+    }
+}
+
+private struct AddImageTile: View {
+    let brandColor: Color
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .stroke(style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
+            .foregroundStyle(.white.opacity(0.28))
+            .overlay {
+                Image(systemName: "plus")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(brandColor)
+            }
+    }
+}
+
+private struct DetailImage: View {
+    let data: Data
+
+    var body: some View {
+        if let image = UIImage(data: data) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .clipped()
+        } else {
+            Rectangle()
+                .fill(.white.opacity(0.08))
+                .overlay {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.white.opacity(0.48))
+                }
+        }
+    }
+}
+
+private struct DetailFitImage: View {
+    let data: Data
+
+    var body: some View {
+        if let image = UIImage(data: data) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+        } else {
+            Rectangle()
+                .fill(.white.opacity(0.08))
+                .frame(height: 160)
+                .overlay {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.white.opacity(0.48))
+                }
+        }
+    }
+}
+
+private struct HosieryQuantitySummaryRow: View {
+    let sizeGroup: HosierySizeGroup
+    let cardColor: Color
+
+    var body: some View {
+        Text("\(sizeGroup.size) · \(sizeGroup.totalQuantity)")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(cardColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(.white.opacity(0.08), lineWidth: 1)
+            }
+    }
+}
+
+private struct HosieryQuantityEditRow: View {
+    let sizeGroup: HosierySizeGroup
+    let brandColor: Color
+    let cardColor: Color
+    let onDecrement: () -> Void
+    let onIncrement: () -> Void
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Text(sizeGroup.size)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button(action: onDecrement) {
+                Image(systemName: "minus")
+                    .font(.headline)
+                    .frame(width: 38, height: 38)
+                    .background(.white.opacity(0.1), in: Circle())
+            }
+            .foregroundStyle(.white)
+            .disabled(sizeGroup.totalQuantity <= 0)
+
+            Text("\(sizeGroup.totalQuantity)")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 48)
+
+            Button(action: onIncrement) {
+                Image(systemName: "plus")
+                    .font(.headline)
+                    .frame(width: 38, height: 38)
+                    .background(brandColor.opacity(0.18), in: Circle())
+            }
+            .foregroundStyle(brandColor)
+        }
+        .padding(16)
+        .background(cardColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(.white.opacity(0.08), lineWidth: 1)
+        }
+    }
+}
+
+private struct AddSizeInventoryView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let sizeOptions: [String]
+    let backgroundColor: Color
+    let brandColor: Color
+    let cardColor: Color
+    let onAdd: (String, Int) -> Void
+
+    @State private var selectedSize: String
+    @State private var quantity = 1
+
+    init(
+        sizeOptions: [String],
+        backgroundColor: Color,
+        brandColor: Color,
+        cardColor: Color,
+        onAdd: @escaping (String, Int) -> Void
+    ) {
+        self.sizeOptions = sizeOptions
+        self.backgroundColor = backgroundColor
+        self.brandColor = brandColor
+        self.cardColor = cardColor
+        self.onAdd = onAdd
+        _selectedSize = State(initialValue: sizeOptions.first ?? "M")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("尺码") {
+                    Picker("尺码", selection: $selectedSize) {
+                        ForEach(sizeOptions, id: \.self) { size in
+                            Text(size).tag(size)
+                        }
+                    }
+                }
+                .listRowBackground(cardColor)
+
+                Section("数量") {
+                    TextField("数量", value: $quantity, format: .number)
+                        .keyboardType(.numberPad)
+                }
+                .listRowBackground(cardColor)
+            }
+            .scrollContentBackground(.hidden)
+            .background(backgroundColor)
+            .navigationTitle("添加尺码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbarBackground(backgroundColor, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        dismiss()
+                    }
+                    .foregroundStyle(.white.opacity(0.8))
+                }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("添加") {
+                        onAdd(selectedSize, max(quantity, 0))
+                        dismiss()
+                    }
+                    .foregroundStyle(brandColor)
+                }
+            }
+        }
+        .tint(brandColor)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct HosieryColorInventorySheet: View {
+    @State private var itemToEdit: HosieryItem?
+
+    let colorGroup: HosieryColorGroup
+    let backgroundColor: Color
+    let brandColor: Color
+    let cardColor: Color
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                backgroundColor
+                    .ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ForEach(colorGroup.items) { item in
+                            Button {
+                                itemToEdit = item
+                            } label: {
+                                HosierySizeInventoryRow(item: item, brandColor: brandColor, cardColor: cardColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(20)
+                }
+            }
+            .navigationTitle(colorGroup.color)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbarBackground(backgroundColor, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .sheet(item: $itemToEdit) { item in
+                HosieryItemFormView(item: item, backgroundColor: backgroundColor, brandColor: brandColor, cardColor: cardColor)
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct HosierySizeInventoryRow: View {
+    let item: HosieryItem
+    let brandColor: Color
+    let cardColor: Color
+
+    private var displaySize: String {
+        let trimmedSize = item.size.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedSize.isEmpty ? "未标注尺码" : trimmedSize
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(displaySize)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+
+                Text(item.isWorn ? "已穿" : "未穿")
+                    .font(.caption)
+                    .foregroundStyle(item.isWorn ? brandColor : .white.opacity(0.56))
+            }
+
+            Spacer()
+
+            Text("x\(item.quantity)")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(brandColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(brandColor.opacity(0.18), in: Capsule())
+
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.36))
         }
         .padding(16)
         .background(cardColor, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
