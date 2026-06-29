@@ -164,34 +164,32 @@ struct ContentView: View {
                         .foregroundStyle(.white.opacity(0.75))
                     }
                 } else {
-                    List {
-                        ForEach(groupedItems, id: \.brand) { group in
-                            Section {
-                                ForEach(group.items, id: \.id) { item in
-                                    HosieryRowCard(item: item)
-                                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                                        .listRowBackground(Color.clear)
-                                        .listRowSeparator(.hidden)
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(groupedItems, id: \.brand) { group in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(group.brand.uppercased())
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(Color(hex: "#C4923D"))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(Color(hex: "#C4923D").opacity(0.15))
+                                        .clipShape(Capsule())
+                                        .padding(.leading, 16)
+                                        .padding(.top, 16)
+
+                                    ForEach(group.items, id: \.id) { item in
+                                        HosieryRowCard(item: item)
+                                            .padding(.horizontal, 16)
+                                            .padding(.bottom, 8)
+                                    }
                                 }
-                            } header: {
-                                Text(group.brand.uppercased())
-                                    .font(.caption)
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(Color(hex: "#C4923D"))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(Color(hex: "#C4923D").opacity(0.15))
-                                    .clipShape(Capsule())
-                                    .padding(.leading, 16)
-                                    .padding(.top, 8)
-                                    .textCase(nil)
                             }
+
+                            Spacer().frame(height: 80)
                         }
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
                     .background(backgroundColor)
-                    .environment(\.defaultMinListRowHeight, 0)
                 }
             }
             .navigationTitle("Closet")
@@ -262,7 +260,6 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
     }
-
     private func deleteItem(_ item: HosieryItem) {
         modelContext.delete(item)
         try? modelContext.save()
@@ -865,14 +862,6 @@ private struct HosieryRowCard: View {
             ZStack(alignment: .bottomLeading) {
                 cardBackground
 
-                if item.thumbnailImageData != nil {
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.65)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.displayModelName)
                         .font(.system(size: 17, weight: .bold))
@@ -881,10 +870,13 @@ private struct HosieryRowCard: View {
 
                     Text(item.variantSummary.isEmpty ? "暂无变体信息" : item.variantSummary)
                         .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(.white.opacity(0.85))
                         .lineLimit(1)
                 }
-                .padding(14)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .padding(10)
 
                 VStack {
                     HStack {
@@ -1140,7 +1132,6 @@ private struct HosieryColorTile: View {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
         } else {
             ZStack {
